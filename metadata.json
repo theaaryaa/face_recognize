@@ -1,0 +1,6 @@
+{
+  "name": "VisionTrack — Real-Time AI Face Detection",
+  "description": "Real-time AI webcam face detection dashboard with multi-face tracking, confidence analytics, detection history with CSV export, and complete downloadable Python OpenCV/YOLO project source.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
