@@ -15,6 +15,8 @@ const SAMPLE_RECORDS: DetectionHistoryRecord[] = [
     eventType: 'live_log',
     sourceLabel: 'Study Group (3 Faces)',
     faceCount: 3,
+    dominantEmotion: 'Happy',
+    identifiedNames: ['Maya', 'Liam'],
     avgConfidence: 0.94,
     maxConfidence: 0.97,
     modelName: 'BlazeFace Neural (Short-Range)',
@@ -26,6 +28,7 @@ const SAMPLE_RECORDS: DetectionHistoryRecord[] = [
     eventType: 'screenshot',
     sourceLabel: 'Webcam, HD "Pro"',
     faceCount: 1,
+    dominantEmotion: 'Neutral',
     avgConfidence: 0.86,
     maxConfidence: 0.86,
     modelName: 'BlazeFace Neural (Short-Range)',
@@ -34,7 +37,7 @@ const SAMPLE_RECORDS: DetectionHistoryRecord[] = [
   },
 ];
 
-test('filterHistoryRecords filters by event type, minFaces, and search query', () => {
+test('filterHistoryRecords filters by event type, minFaces, emotion, and identified names', () => {
   assert.equal(
     filterHistoryRecords(SAMPLE_RECORDS, { search: '', eventType: 'screenshot', minFaces: 0 })
       .length,
@@ -45,7 +48,12 @@ test('filterHistoryRecords filters by event type, minFaces, and search query', (
     1
   );
   assert.equal(
-    filterHistoryRecords(SAMPLE_RECORDS, { search: 'study', eventType: 'all', minFaces: 0 })
+    filterHistoryRecords(SAMPLE_RECORDS, { search: 'happy', eventType: 'all', minFaces: 0 })
+      .length,
+    1
+  );
+  assert.equal(
+    filterHistoryRecords(SAMPLE_RECORDS, { search: 'maya', eventType: 'all', minFaces: 0 })
       .length,
     1
   );
@@ -59,16 +67,22 @@ test('summarizeHistory computes peak faces, mean confidence, and screenshot coun
   assert.equal(summary.screenshotsCount, 1);
 });
 
-test('serializeHistoryToCsv escapes commas and quotes properly', () => {
+test('serializeHistoryToCsv escapes commas and quotes properly and includes emotion & identified_faces', () => {
   const csv = serializeHistoryToCsv(SAMPLE_RECORDS);
   const lines = csv.split('\n');
   assert.equal(lines.length, 3);
-  assert.ok(lines[0].startsWith('id,timestamp,event_type,source,face_count'));
+  assert.ok(
+    lines[0].startsWith('id,timestamp,event_type,source,face_count,dominant_emotion,identified_faces')
+  );
+  assert.ok(lines[1].includes(',Happy,Maya; Liam,'));
   assert.ok(lines[2].includes('"Webcam, HD ""Pro"""'));
 });
 
-test('serializeHistoryToSql produces valid SQLite table and insert statements', () => {
+test('serializeHistoryToSql produces valid SQLite table and insert statements with dominant_emotion and identified_faces', () => {
   const sql = serializeHistoryToSql(SAMPLE_RECORDS);
   assert.ok(sql.includes('CREATE TABLE IF NOT EXISTS detection_history'));
-  assert.ok(sql.includes("INSERT INTO detection_history"));
+  assert.ok(sql.includes('dominant_emotion TEXT'));
+  assert.ok(sql.includes('identified_faces TEXT'));
+  assert.ok(sql.includes("'Happy'"));
+  assert.ok(sql.includes("'Maya, Liam'"));
 });

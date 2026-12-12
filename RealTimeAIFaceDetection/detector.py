@@ -1,14 +1,11 @@
-"""Real-time AI face detection (YOLO / OpenCV YuNet / MediaPipe) with IoU tracking.
-
-Strictly performs face detection and geometric frame-to-frame tracking.
-Does NOT perform face recognition or identity matching.
-"""
+"""Real-time AI face detection (YOLO / OpenCV YuNet / MediaPipe), 12 emotions, and local face ID."""
 
 from __future__ import annotations
 
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import cv2
@@ -16,9 +13,11 @@ import numpy as np
 
 from config import (
     BBOX_COLOR_BGR,
+    BBOX_IDENTIFIED_BGR,
     BBOX_TEXT_BG_BGR,
     BBOX_TEXT_COLOR_BGR,
     DEFAULT_CONFIDENCE,
+    DEFAULT_ENABLE_RECOGNITION,
     DEFAULT_NMS_THRESHOLD,
     DEFAULT_SCALE_FACTOR,
     KEYPOINT_COLOR_BGR,
@@ -33,6 +32,9 @@ from config import (
     ensure_directories,
 )
 
+from emotion import EmotionDetector, dominant_emotion_from_detections
+from recognizer import FaceIdentifier
+
 
 @dataclass
 class FaceDetection:
@@ -42,6 +44,10 @@ class FaceDetection:
     confidence: float
     track_id: int = 0
     keypoints: List[Tuple[int, int]] = field(default_factory=list)
+    emotion: str = ""
+    emotion_confidence: float = 0.0
+    person_name: str = ""
+    match_score: float = 0.0
 
 
 def compute_iou(
@@ -147,6 +153,8 @@ class FaceDetector:
         nms_threshold: float = DEFAULT_NMS_THRESHOLD,
         scale_factor: float = DEFAULT_SCALE_FACTOR,
         enable_tracking: bool = True,
+        enable_emotions: bool = True,
+        enable_recognition: bool = DEFAULT_ENABLE_RECOGNITION,
     ) -> None:
         ensure_directories()
         self.requested_model = model_name
@@ -155,9 +163,13 @@ class FaceDetector:
         self.nms_threshold = nms_threshold
         self.scale_factor = scale_factor
         self.enable_tracking = enable_tracking
+        self.enable_emotions = enable_emotions
+        self.enable_recognition = enable_recognition
         self.status_message = "Initializing detector..."
 
         self._tracker = IoUFaceTracker()
+        self._emotion_detector = EmotionDetector()
+        self._identifier = FaceIdentifier()
         self._yolo_model = None
         self._yunet_model = None
         self._mp_detector = None
@@ -267,6 +279,32 @@ class FaceDetector:
         if not enabled:
             self._tracker.reset()
 
+    def set_emotions(self, enabled: bool) -> None:
+        self.enable_emotions = enabled
+
+    def set_recognition(self, enabled: bool) -> None:
+        self.enable_recognition = enabled
+
+    def add_known_face(self, person_name: str, image_path: Path) -> Tuple[bool, str]:
+        return self._identifier.enroll_image_file(person_name, image_path)
+
+    def reload_known_faces(self) -> int:
+        return self._identifier.reload_known_faces()
+
+    @property
+    def known_face_count(self) -> int:
+        return self._identifier.known_count
+
+    def calibrate_neutral(self) -> bool:
+        return self._emotion_detector.calibrate_neutral()
+
+    def reset_neutral(self) -> None:
+        self._emotion_detector.reset_neutral()
+
+    @property
+    def is_neutral_calibrated(self) -> bool:
+        return self._emotion_detector.is_calibrated
+
     def detect(self, frame: np.ndarray) -> Tuple[List[FaceDetection], float]:
         """Run real-time face detection on a BGR frame and return detections + ms."""
         start_time = time.perf_counter()
@@ -361,6 +399,30 @@ class FaceDetector:
                 det.track_id = idx
             tracked = raw_detections
 
+        if self.enable_emotions and self._emotion_detector.available:
+            for det in tracked:
+                emotion_label, emotion_conf = self._emotion_detector.predict_for_bbox(
+                    frame, det.bbox, track_id=det.track_id
+                )
+                det.emotion = emotion_label
+                det.emotion_confidence = emotion_conf
+
+        if self.enable_recognition and self._identifier.known_count > 0:
+            scored_matches: List[Tuple[float, int, str]] = []
+            for idx, det in enumerate(tracked):
+                person_name, match_score = self._identifier.identify_crop(frame, det.bbox)
+                if person_name:
+                    scored_matches.append((match_score, idx, person_name))
+            scored_matches.sort(key=lambda item: item[0], reverse=True)
+            used_names = set()
+            for match_score, idx, person_name in scored_matches:
+                key = person_name.strip().lower()
+                if key in used_names:
+                    continue
+                used_names.add(key)
+                tracked[idx].person_name = person_name
+                tracked[idx].match_score = match_score
+
         inference_ms = (time.perf_counter() - start_time) * 1000.0
         return tracked, inference_ms
 
@@ -371,32 +433,37 @@ class FaceDetector:
         fps: float,
         show_keypoints: bool = False,
         show_track_id: bool = True,
+        show_emotions: bool = True,
+        show_names: bool = True,
     ) -> np.ndarray:
-        """Render green bounding boxes, confidence percentages, and live HUD overlay."""
+        """Render bounding boxes (sky-blue for named matches, green for unnamed), emotions, and HUD."""
         output = frame.copy()
         h, w = output.shape[:2]
 
         for det in detections:
             x1, y1, x2, y2 = det.bbox
-            cv2.rectangle(output, (x1, y1), (x2, y2), BBOX_COLOR_BGR, 2)
+            is_named = bool(show_names and det.person_name)
+            box_color = BBOX_IDENTIFIED_BGR if is_named else BBOX_COLOR_BGR
+            cv2.rectangle(output, (x1, y1), (x2, y2), box_color, 2)
 
             corner = max(10, min(24, (x2 - x1) // 5))
             thickness = 3
-            cv2.line(output, (x1, y1), (x1 + corner, y1), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x1, y1), (x1, y1 + corner), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x2, y1), (x2 - corner, y1), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x2, y1), (x2, y1 + corner), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x1, y2), (x1 + corner, y2), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x1, y2), (x1, y2 - corner), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x2, y2), (x2 - corner, y2), BBOX_COLOR_BGR, thickness)
-            cv2.line(output, (x2, y2), (x2, y2 - corner), BBOX_COLOR_BGR, thickness)
+            cv2.line(output, (x1, y1), (x1 + corner, y1), box_color, thickness)
+            cv2.line(output, (x1, y1), (x1, y1 + corner), box_color, thickness)
+            cv2.line(output, (x2, y1), (x2 - corner, y1), box_color, thickness)
+            cv2.line(output, (x2, y1), (x2, y1 + corner), box_color, thickness)
+            cv2.line(output, (x1, y2), (x1 + corner, y2), box_color, thickness)
+            cv2.line(output, (x1, y2), (x1, y2 - corner), box_color, thickness)
+            cv2.line(output, (x2, y2), (x2 - corner, y2), box_color, thickness)
+            cv2.line(output, (x2, y2), (x2, y2 - corner), box_color, thickness)
 
             conf_pct = det.confidence * 100.0
-            label = (
-                f"Face #{det.track_id}  {conf_pct:.1f}%"
-                if show_track_id
-                else f"Face  {conf_pct:.1f}%"
-            )
+            if is_named:
+                id_part = det.person_name
+            else:
+                id_part = f"Face #{det.track_id}" if show_track_id else "Face"
+            emotion_part = f" | {det.emotion}" if (show_emotions and det.emotion) else ""
+            label = f"{id_part}{emotion_part}  {conf_pct:.0f}%"
             (tw, th), baseline = cv2.getTextSize(
                 label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 1
             )
@@ -412,7 +479,7 @@ class FaceDetector:
                 output,
                 (x1, label_y - th - 8),
                 (min(w - 1, x1 + tw + 12), label_y + baseline - 2),
-                BBOX_COLOR_BGR,
+                box_color,
                 1,
             )
             cv2.putText(
@@ -430,7 +497,13 @@ class FaceDetector:
                 for kx, ky in det.keypoints:
                     cv2.circle(output, (kx, ky), 3, KEYPOINT_COLOR_BGR, cv2.FILLED)
 
-        hud_text = f"Faces: {len(detections)}  |  FPS: {fps:.1f}"
+        dominant = (
+            dominant_emotion_from_detections([d.emotion for d in detections])
+            if show_emotions
+            else ""
+        )
+        mood_part = f"  |  Mood: {dominant}" if dominant else ""
+        hud_text = f"Faces: {len(detections)}  |  FPS: {fps:.1f}{mood_part}"
         (hw, hh), _ = cv2.getTextSize(hud_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
         cv2.rectangle(output, (14, 14), (28 + hw, 28 + hh), BBOX_TEXT_BG_BGR, cv2.FILLED)
         cv2.rectangle(output, (14, 14), (28 + hw, 28 + hh), BBOX_COLOR_BGR, 1)

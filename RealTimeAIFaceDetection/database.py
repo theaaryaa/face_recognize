@@ -34,6 +34,8 @@ class DetectionDatabase:
                     timestamp TEXT NOT NULL,
                     event_type TEXT NOT NULL,
                     face_count INTEGER NOT NULL,
+                    dominant_emotion TEXT DEFAULT '',
+                    identified_faces TEXT DEFAULT '',
                     avg_confidence REAL NOT NULL,
                     max_confidence REAL NOT NULL,
                     model_name TEXT NOT NULL,
@@ -43,6 +45,18 @@ class DetectionDatabase:
                 )
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(detection_history)").fetchall()
+            }
+            if "dominant_emotion" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE detection_history ADD COLUMN dominant_emotion TEXT DEFAULT ''"
+                )
+            if "identified_faces" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE detection_history ADD COLUMN identified_faces TEXT DEFAULT ''"
+                )
             conn.commit()
 
     def log_detection(
@@ -55,6 +69,8 @@ class DetectionDatabase:
         fps: float,
         event_type: str = "live_log",
         screenshot_path: str = "",
+        dominant_emotion: str = "",
+        identified_faces: str = "",
         timestamp: Optional[str] = None,
     ) -> int:
         """Insert a detection record and return its row ID."""
@@ -63,15 +79,17 @@ class DetectionDatabase:
             cursor = conn.execute(
                 """
                 INSERT INTO detection_history (
-                    timestamp, event_type, face_count, avg_confidence,
-                    max_confidence, model_name, camera_index, fps, screenshot_path
+                    timestamp, event_type, face_count, dominant_emotion, identified_faces,
+                    avg_confidence, max_confidence, model_name, camera_index, fps, screenshot_path
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts,
                     event_type,
                     int(face_count),
+                    str(dominant_emotion),
+                    str(identified_faces),
                     round(float(avg_confidence), 4),
                     round(float(max_confidence), 4),
                     str(model_name),
@@ -88,8 +106,8 @@ class DetectionDatabase:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, timestamp, event_type, face_count, avg_confidence,
-                       max_confidence, model_name, camera_index, fps, screenshot_path
+                SELECT id, timestamp, event_type, face_count, dominant_emotion, identified_faces,
+                       avg_confidence, max_confidence, model_name, camera_index, fps, screenshot_path
                 FROM detection_history
                 ORDER BY id DESC
                 LIMIT ?
@@ -124,6 +142,8 @@ class DetectionDatabase:
             "timestamp",
             "event_type",
             "face_count",
+            "dominant_emotion",
+            "identified_faces",
             "avg_confidence",
             "max_confidence",
             "model_name",

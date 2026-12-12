@@ -239,6 +239,8 @@ export function HistoryView({
                   <th className="px-4 py-3">Event</th>
                   <th className="px-4 py-3">Source</th>
                   <th className="px-4 py-3 text-right">Faces</th>
+                  <th className="px-4 py-3">Identified</th>
+                  <th className="px-4 py-3">Emotion</th>
                   <th className="px-4 py-3 text-right">Avg Conf</th>
                   <th className="px-4 py-3 text-right">Max Conf</th>
                   <th className="px-4 py-3 text-right">FPS</th>
@@ -260,6 +262,14 @@ export function HistoryView({
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs font-semibold tabular-nums text-emerald-400">
                       {rec.faceCount}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-medium text-slate-200 whitespace-nowrap">
+                      {rec.identifiedNames && rec.identifiedNames.length > 0
+                        ? rec.identifiedNames.join(', ')
+                        : '—'}
+                    </td>
+                    <td className="px-4 py-3 text-xs font-medium text-sky-300 whitespace-nowrap">
+                      {rec.dominantEmotion || '—'}
                     </td>
                     <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-emerald-400">
                       {(rec.avgConfidence * 100).toFixed(1)}%
@@ -329,6 +339,22 @@ export function HistoryView({
                 <span className="font-mono text-xs text-emerald-400">
                   {previewRecord.faceCount} face(s)
                 </span>
+                {previewRecord.dominantEmotion && (
+                  <>
+                    <span className="mx-2 text-slate-500">·</span>
+                    <span className="text-xs font-medium text-sky-300">
+                      {previewRecord.dominantEmotion}
+                    </span>
+                  </>
+                )}
+                {previewRecord.identifiedNames && previewRecord.identifiedNames.length > 0 && (
+                  <>
+                    <span className="mx-2 text-slate-500">·</span>
+                    <span className="text-xs font-medium text-emerald-300">
+                      {previewRecord.identifiedNames.join(', ')}
+                    </span>
+                  </>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button

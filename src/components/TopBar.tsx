@@ -1,6 +1,6 @@
 import { Download } from 'lucide-react';
 
-export type WorkspaceTab = 'live' | 'history' | 'python' | 'setup';
+export type WorkspaceTab = 'live' | 'known' | 'history' | 'python' | 'setup';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
@@ -11,6 +11,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: Array<{ id: WorkspaceTab; label: string }> = [
   { id: 'live', label: 'Live Detector' },
+  { id: 'known', label: 'Known Faces' },
   { id: 'history', label: 'History & Exports' },
   { id: 'python', label: 'Python Project' },
   { id: 'setup', label: 'Setup Guide' },

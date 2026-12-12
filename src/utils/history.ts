@@ -1,3 +1,5 @@
+import type { EmotionLabel } from './emotion';
+
 export type DetectionEventType = 'live_log' | 'screenshot' | 'saved_faces';
 
 export interface DetectionHistoryRecord {
@@ -8,6 +10,8 @@ export interface DetectionHistoryRecord {
   faceCount: number;
   avgConfidence: number; // 0..1
   maxConfidence: number; // 0..1
+  dominantEmotion?: EmotionLabel | '';
+  identifiedNames?: string[];
   modelName: string;
   fps: number;
   screenshotDataUrl?: string;
@@ -48,8 +52,8 @@ export function filterHistoryRecords(
     }
     if (query) {
       const haystack = `${rec.timestamp} ${rec.sourceLabel} ${rec.modelName} ${rec.eventType} ${
-        rec.screenshotFilename ?? ''
-      }`.toLowerCase();
+        rec.dominantEmotion ?? ''
+      } ${(rec.identifiedNames ?? []).join(' ')} ${rec.screenshotFilename ?? ''}`.toLowerCase();
       if (!haystack.includes(query)) return false;
     }
     return true;
@@ -101,6 +105,8 @@ export function serializeHistoryToCsv(records: DetectionHistoryRecord[]): string
     'event_type',
     'source',
     'face_count',
+    'dominant_emotion',
+    'identified_faces',
     'avg_confidence_pct',
     'max_confidence_pct',
     'model_name',
@@ -116,6 +122,8 @@ export function serializeHistoryToCsv(records: DetectionHistoryRecord[]): string
       rec.eventType,
       rec.sourceLabel,
       rec.faceCount,
+      rec.dominantEmotion || '',
+      (rec.identifiedNames ?? []).join('; '),
       (rec.avgConfidence * 100).toFixed(1),
       (rec.maxConfidence * 100).toFixed(1),
       rec.modelName,
@@ -139,6 +147,8 @@ export function serializeHistoryToSql(records: DetectionHistoryRecord[]): string
     '    timestamp TEXT NOT NULL,',
     '    event_type TEXT NOT NULL,',
     '    face_count INTEGER NOT NULL,',
+    '    dominant_emotion TEXT DEFAULT "",',
+    '    identified_faces TEXT DEFAULT "",',
     '    avg_confidence REAL NOT NULL,',
     '    max_confidence REAL NOT NULL,',
     '    model_name TEXT NOT NULL,',
@@ -152,9 +162,11 @@ export function serializeHistoryToSql(records: DetectionHistoryRecord[]): string
   const sqlEsc = (s: string) => s.replace(/'/g, "''");
   const inserts = records.map(
     (r) =>
-      `INSERT INTO detection_history (timestamp, event_type, face_count, avg_confidence, max_confidence, model_name, camera_index, fps, screenshot_path) VALUES ('${sqlEsc(
+      `INSERT INTO detection_history (timestamp, event_type, face_count, dominant_emotion, identified_faces, avg_confidence, max_confidence, model_name, camera_index, fps, screenshot_path) VALUES ('${sqlEsc(
         r.timestamp
-      )}', '${sqlEsc(r.eventType)}', ${r.faceCount}, ${r.avgConfidence.toFixed(
+      )}', '${sqlEsc(r.eventType)}', ${r.faceCount}, '${sqlEsc(
+        r.dominantEmotion ?? ''
+      )}', '${sqlEsc((r.identifiedNames ?? []).join(', '))}', ${r.avgConfidence.toFixed(
         4
       )}, ${r.maxConfidence.toFixed(4)}, '${sqlEsc(r.modelName)}', 0, ${r.fps.toFixed(
         2

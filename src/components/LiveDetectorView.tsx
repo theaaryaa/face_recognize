@@ -10,9 +10,20 @@ import {
   AlertCircle,
   ArrowRight,
   FileSpreadsheet,
+  UserPlus,
 } from 'lucide-react';
 import { TEST_SCENES, TestScene } from '../data/testScenes';
 import { DetectorProfile, faceDetectorService } from '../services/faceDetectorService';
+import {
+  ALL_EMOTIONS,
+  BlendshapeMap,
+  EmotionLabel,
+  EmotionSmoother,
+  getBarWidthClass,
+  getEmotionBarClass,
+  summarizeFrameEmotions,
+} from '../utils/emotion';
+import { DEFAULT_MATCH_THRESHOLD, KnownFaceRecord } from '../utils/faceRecognition';
 import {
   DetectionHistoryRecord,
   formatTimestamp,
@@ -31,12 +42,19 @@ interface SavedFaceCrop {
   id: string;
   trackId: number;
   confidence: number;
+  emotion?: EmotionLabel;
+  emotionConfidence?: number;
+  personName?: string;
+  faceDescriptor?: number[];
   dataUrl: string;
   filename: string;
 }
 
 interface LiveDetectorViewProps {
   history: DetectionHistoryRecord[];
+  knownFaces: KnownFaceRecord[];
+  onAddKnownFace: (record: KnownFaceRecord) => void;
+  onOpenKnownFaces: () => void;
   onLogHistory: (record: DetectionHistoryRecord) => void;
   onOpenFullHistory: () => void;
   onNotify: (message: string) => void;
@@ -44,6 +62,9 @@ interface LiveDetectorViewProps {
 
 export function LiveDetectorView({
   history,
+  knownFaces,
+  onAddKnownFace,
+  onOpenKnownFaces,
   onLogHistory,
   onOpenFullHistory,
   onNotify,
@@ -58,6 +79,8 @@ export function LiveDetectorView({
 
   // Tracking & loop refs
   const trackerRef = useRef<IoUFaceTracker>(new IoUFaceTracker(0.3, 10));
+  const emotionSmootherRef = useRef<EmotionSmoother>(new EmotionSmoother(0.48, 0.04));
+  const neutralBaselineRef = useRef<BlendshapeMap | null>(null);
   const fpsMonitorRef = useRef<FpsMonitor>(new FpsMonitor(1000));
   const rafRef = useRef<number | null>(null);
   const sceneTimerRef = useRef<number | null>(null);
@@ -78,10 +101,15 @@ export function LiveDetectorView({
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
 
   // Settings state
-  const [confidenceThreshold, setConfidenceThreshold] = useState<number>(0.45);
+  const [confidenceThreshold, setConfidenceThreshold] = useState<number>(0.4);
   const [detectorProfile, setDetectorProfile] = useState<DetectorProfile>('short-range-fast');
   const [scaleFactor, setScaleFactor] = useState<number>(0.75);
   const [enableTracking, setEnableTracking] = useState<boolean>(true);
+  const [enableEmotions, setEnableEmotions] = useState<boolean>(true);
+  const [enableIdentification, setEnableIdentification] = useState<boolean>(true);
+  const [recognitionThreshold, setRecognitionThreshold] = useState<number>(DEFAULT_MATCH_THRESHOLD);
+  const [showAllEmotions, setShowAllEmotions] = useState<boolean>(false);
+  const [isNeutralCalibrated, setIsNeutralCalibrated] = useState<boolean>(false);
   const [showKeypoints, setShowKeypoints] = useState<boolean>(false);
   const [mirrorWebcam, setMirrorWebcam] = useState<boolean>(true);
   const [autoLogEnabled, setAutoLogEnabled] = useState<boolean>(true);
@@ -93,7 +121,10 @@ export function LiveDetectorView({
   const [liveFps, setLiveFps] = useState<number>(0);
   const [peakFaces, setPeakFaces] = useState<number>(0);
   const [inferenceMs, setInferenceMs] = useState<number>(0);
+  const [dominantEmotion, setDominantEmotion] = useState<EmotionLabel | null>(null);
+  const [emotionAverages, setEmotionAverages] = useState<Array<{ label: EmotionLabel; score: number }>>([]);
   const [savedFaceCrops, setSavedFaceCrops] = useState<SavedFaceCrop[]>([]);
+  const [cropNameInputs, setCropNameInputs] = useState<Record<string, string>>({});
 
   // Mirror latest settings into refs so running loops read fresh values without teardown
   const settingsRef = useRef({
@@ -101,6 +132,10 @@ export function LiveDetectorView({
     detectorProfile,
     scaleFactor,
     enableTracking,
+    enableEmotions,
+    enableIdentification,
+    recognitionThreshold,
+    knownFaces,
     showKeypoints,
     mirrorWebcam,
     autoLogEnabled,
@@ -115,6 +150,10 @@ export function LiveDetectorView({
       detectorProfile,
       scaleFactor,
       enableTracking,
+      enableEmotions,
+      enableIdentification,
+      recognitionThreshold,
+      knownFaces,
       showKeypoints,
       mirrorWebcam,
       autoLogEnabled,
@@ -127,6 +166,10 @@ export function LiveDetectorView({
     detectorProfile,
     scaleFactor,
     enableTracking,
+    enableEmotions,
+    enableIdentification,
+    recognitionThreshold,
+    knownFaces,
     showKeypoints,
     mirrorWebcam,
     autoLogEnabled,
@@ -191,13 +234,18 @@ export function LiveDetectorView({
     }
   }, [detectorProfile, confidenceThreshold, modelStatus]);
 
-  // Draw bounding boxes, corner brackets, confidence % and optional landmarks
+  // Draw bounding boxes, corner brackets, identified names, emotion labels, and optional landmarks
   const renderAnnotatedFrame = useCallback(
     (
       sourceCanvas: HTMLCanvasElement,
       detections: TrackedFaceDetection[],
       fpsValue: number,
-      opts: { showKeypoints: boolean; enableTracking: boolean }
+      opts: {
+        showKeypoints: boolean;
+        enableTracking: boolean;
+        enableEmotions: boolean;
+        enableIdentification: boolean;
+      }
     ) => {
       const displayCanvas = canvasRef.current;
       if (!displayCanvas) return;
@@ -217,9 +265,11 @@ export function LiveDetectorView({
         const { x1, y1, x2, y2 } = det.bbox;
         const bw = x2 - x1;
         const bh = y2 - y1;
+        const isIdentified = opts.enableIdentification && Boolean(det.personName);
+        const boxColor = isIdentified ? '#38BDF8' : '#22C55E';
 
-        // Green detection box
-        ctx.strokeStyle = '#22C55E';
+        // Detection box (sky-blue for identified named people, emerald-green for detected faces)
+        ctx.strokeStyle = boxColor;
         ctx.lineWidth = 2;
         ctx.strokeRect(x1, y1, bw, bh);
 
@@ -227,27 +277,32 @@ export function LiveDetectorView({
         const corner = Math.max(10, Math.min(24, Math.round(bw * 0.2)));
         ctx.lineWidth = 3.5;
         ctx.beginPath();
-        // Top-left
         ctx.moveTo(x1, y1 + corner);
         ctx.lineTo(x1, y1);
         ctx.lineTo(x1 + corner, y1);
-        // Top-right
         ctx.moveTo(x2 - corner, y1);
         ctx.lineTo(x2, y1);
         ctx.lineTo(x2, y1 + corner);
-        // Bottom-left
         ctx.moveTo(x1, y2 - corner);
         ctx.lineTo(x1, y2);
         ctx.lineTo(x1 + corner, y2);
-        // Bottom-right
         ctx.moveTo(x2 - corner, y2);
         ctx.lineTo(x2, y2);
         ctx.lineTo(x2, y2 - corner);
         ctx.stroke();
 
-        // Label badge above box
-        const pct = (det.confidence * 100).toFixed(1);
-        const label = opts.enableTracking ? `Face #${det.trackId}  ${pct}%` : `Face  ${pct}%`;
+        // Label badge above box (identified name or Face #ID + emotion + confidence)
+        const idPrefix = isIdentified
+          ? det.personName!
+          : opts.enableTracking
+            ? `Face #${det.trackId}`
+            : 'Face';
+        const hasEmotion = opts.enableEmotions && Boolean(det.emotion);
+        const pct = (
+          (hasEmotion ? det.emotionConfidence ?? det.confidence : det.confidence) * 100
+        ).toFixed(0);
+        const emotionSuffix = hasEmotion ? ` · ${det.emotion}` : '';
+        const label = `${idPrefix}${emotionSuffix}  ${pct}%`;
         ctx.font = '600 13px "JetBrains Mono", monospace';
         const metrics = ctx.measureText(label);
         const labelW = Math.ceil(metrics.width) + 14;
@@ -255,9 +310,9 @@ export function LiveDetectorView({
         const labelX = Math.max(4, Math.min(w - labelW - 4, x1));
         const labelY = y1 > labelH + 6 ? y1 - labelH - 4 : y1 + 4;
 
-        ctx.fillStyle = 'rgba(7, 13, 25, 0.88)';
+        ctx.fillStyle = 'rgba(7, 13, 25, 0.92)';
         ctx.fillRect(labelX, labelY, labelW, labelH);
-        ctx.strokeStyle = '#22C55E';
+        ctx.strokeStyle = boxColor;
         ctx.lineWidth = 1;
         ctx.strokeRect(labelX, labelY, labelW, labelH);
 
@@ -276,7 +331,13 @@ export function LiveDetectorView({
       }
 
       // Compact canvas HUD overlay (top-left)
-      const hudText = `Faces: ${detections.length}  |  FPS: ${fpsValue.toFixed(1)}`;
+      const frameSummary = opts.enableEmotions
+        ? summarizeFrameEmotions(detections)
+        : { dominantEmotion: null };
+      const emotionHud = frameSummary.dominantEmotion
+        ? `  |  Mood: ${frameSummary.dominantEmotion}`
+        : '';
+      const hudText = `Faces: ${detections.length}  |  FPS: ${fpsValue.toFixed(1)}${emotionHud}`;
       ctx.font = '600 13px "JetBrains Mono", monospace';
       const hudW = Math.ceil(ctx.measureText(hudText).width) + 20;
       ctx.fillStyle = 'rgba(7, 13, 25, 0.84)';
@@ -290,30 +351,77 @@ export function LiveDetectorView({
     []
   );
 
-  // Shared helper to process a raw canvas frame through BlazeFace + IoU tracker
+  // Shared helper to process a raw canvas frame through BlazeFace + FaceLandmarker + Face ID + IoU tracker
   const processRawCanvasFrame = useCallback(
     (rawCanvas: HTMLCanvasElement, sourceName: string, isVideoFrame = false) => {
       const cfg = settingsRef.current;
-      let runResult;
+      const runResult = faceDetectorService.detectOnImage(
+        rawCanvas,
+        cfg.confidenceThreshold,
+        cfg.enableEmotions,
+        {
+          isVideoFrame,
+          neutralBaseline: neutralBaselineRef.current,
+          enableIdentification: cfg.enableIdentification,
+          knownFaces: cfg.knownFaces,
+          recognitionThreshold: cfg.recognitionThreshold,
+        }
+      );
 
-      if (isVideoFrame && videoRef.current && videoRef.current.readyState >= 2) {
-        // Detect on offscreen rawCanvas (already mirrored & scaled) via image detector for consistent coordinates
-        runResult = faceDetectorService.detectOnImage(rawCanvas, cfg.confidenceThreshold);
-      } else {
-        runResult = faceDetectorService.detectOnImage(rawCanvas, cfg.confidenceThreshold);
-      }
-
-      const tracked: TrackedFaceDetection[] = cfg.enableTracking
+      const trackedRaw: TrackedFaceDetection[] = cfg.enableTracking
         ? trackerRef.current.update(runResult.detections)
         : runResult.detections.map((d, idx) => ({ ...d, trackId: idx + 1 }));
 
+      // Apply per-track EMA temporal smoothing on live feeds so blinks and lighting flicker never jitter labels
+      const tracked: TrackedFaceDetection[] =
+        cfg.enableEmotions && cfg.feedMode !== 'upload'
+          ? trackedRaw.map((det) => {
+              if (!det.emotion || !det.emotionScores) return det;
+              const smoothed = emotionSmootherRef.current.smooth(det.trackId, {
+                emotion: det.emotion,
+                confidence: det.emotionConfidence ?? 0.6,
+                scores: det.emotionScores,
+              });
+              return {
+                ...det,
+                emotion: smoothed.emotion,
+                emotionConfidence: smoothed.confidence,
+                emotionScores: smoothed.scores,
+              };
+            })
+          : trackedRaw;
+
       const fps = fpsMonitorRef.current.tick(performance.now());
       const { avgConfidence: avgC, maxConfidence: maxC } = computeConfidenceStats(tracked);
+      const emotionSummary = cfg.enableEmotions
+        ? summarizeFrameEmotions(tracked)
+        : { dominantEmotion: null };
+
+      // Compute full 12-emotion average distribution sorted from strongest to weakest
+      let allExpressions: Array<{ label: EmotionLabel; score: number }> = [];
+      if (cfg.enableEmotions) {
+        const withScores = tracked.filter((d) => Boolean(d.emotionScores));
+        if (withScores.length > 0) {
+          allExpressions = ALL_EMOTIONS.map((label) => {
+            const total = withScores.reduce(
+              (acc, d) => acc + (d.emotionScores?.[label] ?? 0),
+              0
+            );
+            return { label, score: total / withScores.length };
+          }).sort((a, b) => b.score - a.score);
+        }
+      }
+
+      const identifiedNames = Array.from(
+        new Set(tracked.map((d) => d.personName).filter((n): n is string => Boolean(n)))
+      );
 
       currentDetectionsRef.current = tracked;
       renderAnnotatedFrame(rawCanvas, tracked, fps, {
         showKeypoints: cfg.showKeypoints,
         enableTracking: cfg.enableTracking,
+        enableEmotions: cfg.enableEmotions,
+        enableIdentification: cfg.enableIdentification,
       });
 
       setFaceCount(tracked.length);
@@ -322,6 +430,8 @@ export function LiveDetectorView({
       setLiveFps(fps);
       setInferenceMs(runResult.inferenceMs);
       setPeakFaces((prev) => Math.max(prev, tracked.length));
+      setDominantEmotion(emotionSummary.dominantEmotion);
+      setEmotionAverages(allExpressions);
 
       const now = Date.now();
       if (
@@ -339,6 +449,8 @@ export function LiveDetectorView({
           eventType: 'live_log',
           sourceLabel: sourceName,
           faceCount: tracked.length,
+          dominantEmotion: emotionSummary.dominantEmotion ?? '',
+          identifiedNames,
           avgConfidence: avgC,
           maxConfidence: maxC,
           modelName: runResult.engineLabel,
@@ -370,6 +482,7 @@ export function LiveDetectorView({
     }
     lastVideoTimeRef.current = -1;
     trackerRef.current.reset();
+    emotionSmootherRef.current.reset();
     fpsMonitorRef.current.reset();
 
     if (nextMode === 'idle') {
@@ -379,6 +492,8 @@ export function LiveDetectorView({
       setMaxConfidence(0);
       setLiveFps(0);
       setInferenceMs(0);
+      setDominantEmotion(null);
+      setEmotionAverages([]);
     }
     setFeedMode(nextMode);
   }, []);
@@ -458,7 +573,7 @@ export function LiveDetectorView({
     }
   }, [modelStatus, activeScene, loadImageAndRun]);
 
-  // Re-run uploaded single photo immediately when confidence slider or keypoints change
+  // Re-run uploaded single photo immediately when settings change
   useEffect(() => {
     if (feedMode === 'upload' && modelStatus === 'ready' && rawCanvasRef.current) {
       processRawCanvasFrame(rawCanvasRef.current, uploadedLabel || 'Uploaded Photo', false);
@@ -467,6 +582,10 @@ export function LiveDetectorView({
     confidenceThreshold,
     showKeypoints,
     enableTracking,
+    enableEmotions,
+    enableIdentification,
+    recognitionThreshold,
+    knownFaces,
     detectorProfile,
     feedMode,
     modelStatus,
@@ -596,6 +715,40 @@ export function LiveDetectorView({
     onNotify(`Loaded test scene: ${scene.label}.`);
   };
 
+  const handleCalibrateNeutral = () => {
+    const withRaw = currentDetectionsRef.current.filter((d) => Boolean(d.rawBlendshapes));
+    if (withRaw.length === 0) {
+      onNotify('Look at the camera with a relaxed face so a neutral baseline can be captured.');
+      return;
+    }
+    const avgBaseline: BlendshapeMap = {};
+    const keys = Object.keys(withRaw[0].rawBlendshapes ?? {});
+    for (const key of keys) {
+      let sum = 0;
+      for (const det of withRaw) {
+        sum += det.rawBlendshapes?.[key] ?? 0;
+      }
+      avgBaseline[key] = sum / withRaw.length;
+    }
+    neutralBaselineRef.current = avgBaseline;
+    emotionSmootherRef.current.reset();
+    setIsNeutralCalibrated(true);
+    if (feedMode === 'upload' && rawCanvasRef.current) {
+      processRawCanvasFrame(rawCanvasRef.current, uploadedLabel || 'Uploaded Photo', false);
+    }
+    onNotify('Calibrated resting neutral expression baseline.');
+  };
+
+  const handleResetCalibration = () => {
+    neutralBaselineRef.current = null;
+    emotionSmootherRef.current.reset();
+    setIsNeutralCalibrated(false);
+    if (feedMode === 'upload' && rawCanvasRef.current) {
+      processRawCanvasFrame(rawCanvasRef.current, uploadedLabel || 'Uploaded Photo', false);
+    }
+    onNotify('Neutral expression baseline cleared.');
+  };
+
   const handlePhotoUpload = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -626,15 +779,29 @@ export function LiveDetectorView({
     const now = new Date();
     const filename = `screenshot_${now.toISOString().replace(/[:.]/g, '-').slice(0, 19)}.png`;
 
+    const identifiedNames = Array.from(
+      new Set(
+        currentDetectionsRef.current
+          .map((d) => d.personName)
+          .filter((n): n is string => Boolean(n))
+      )
+    );
+
     onLogHistory({
       id: `shot-${now.getTime()}`,
       timestamp: formatTimestamp(now),
       eventType: 'screenshot',
       sourceLabel: getCurrentSourceLabel(),
       faceCount,
+      dominantEmotion: dominantEmotion ?? '',
+      identifiedNames,
       avgConfidence,
       maxConfidence,
-      modelName: faceDetectorService.getModelDisplayName(detectorProfile),
+      modelName: faceDetectorService.getModelDisplayName(
+        detectorProfile,
+        enableEmotions,
+        enableIdentification && knownFaces.length > 0
+      ),
       fps: liveFps,
       screenshotDataUrl: dataUrl,
       screenshotFilename: filename,
@@ -682,16 +849,28 @@ export function LiveDetectorView({
       if (!ctx) return;
       ctx.drawImage(rawCanvas, cx1, cy1, cw, ch, 0, 0, cw, ch);
 
+      const emotionSlug = det.emotion ? `_${det.emotion.toLowerCase()}` : '';
+      const nameSlug = det.personName
+        ? `_${det.personName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`
+        : '';
       crops.push({
         id: `crop-${stamp}-${idx}`,
         trackId: det.trackId,
         confidence: det.confidence,
+        emotion: det.emotion,
+        emotionConfidence: det.emotionConfidence,
+        personName: det.personName,
+        faceDescriptor: det.faceDescriptor,
         dataUrl: cropCanvas.toDataURL('image/png'),
-        filename: `face_${stamp}_id${det.trackId}.png`,
+        filename: `face_${stamp}_id${det.trackId}${nameSlug}${emotionSlug}.png`,
       });
     });
 
     setSavedFaceCrops((prev) => [...crops, ...prev].slice(0, 12));
+
+    const identifiedNames = Array.from(
+      new Set(dets.map((d) => d.personName).filter((n): n is string => Boolean(n)))
+    );
 
     const now = new Date();
     onLogHistory({
@@ -700,14 +879,42 @@ export function LiveDetectorView({
       eventType: 'saved_faces',
       sourceLabel: getCurrentSourceLabel(),
       faceCount: crops.length,
+      dominantEmotion: dominantEmotion ?? '',
+      identifiedNames,
       avgConfidence,
       maxConfidence,
-      modelName: faceDetectorService.getModelDisplayName(detectorProfile),
+      modelName: faceDetectorService.getModelDisplayName(
+        detectorProfile,
+        enableEmotions,
+        enableIdentification && knownFaces.length > 0
+      ),
       fps: liveFps,
       screenshotFilename: `${crops.length} cropped face(s)`,
     });
 
-    onNotify(`Extracted ${crops.length} cropped face image(s) below the video preview.`);
+    onNotify(`Extracted ${crops.length} cropped face image(s) below — you can name and enroll any face.`);
+  };
+
+  const handleQuickEnrollCrop = (crop: SavedFaceCrop) => {
+    const typedName = (cropNameInputs[crop.id] ?? '').trim();
+    if (!typedName) {
+      onNotify('Enter a name for this face before enrolling.');
+      return;
+    }
+    if (!crop.faceDescriptor || crop.faceDescriptor.length === 0) {
+      onNotify('No face descriptor available for this crop. Try enrolling via the Known Faces tab.');
+      return;
+    }
+    onAddKnownFace({
+      id: `known-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: typedName,
+      thumbnailDataUrl: crop.dataUrl,
+      descriptor: crop.faceDescriptor,
+      addedAt: formatTimestamp(new Date()),
+      sourceLabel: getCurrentSourceLabel(),
+    });
+    setCropNameInputs((prev) => ({ ...prev, [crop.id]: '' }));
+    onNotify(`Enrolled "${typedName}" — now identifying automatically in live frames.`);
   };
 
   const handleQuickExportCsv = () => {
@@ -755,10 +962,14 @@ export function LiveDetectorView({
                 <span className="text-slate-600" aria-hidden="true">·</span>
                 <span className="text-xs text-slate-400 truncate">
                   {modelStatus === 'loading'
-                    ? 'Loading BlazeFace neural weights...'
+                    ? 'Loading BlazeFace & 12-Emotion weights...'
                     : modelStatus === 'error'
                       ? 'Model failed to load'
-                      : `${faceDetectorService.getModelDisplayName(detectorProfile)} · ${inferenceMs.toFixed(0)}ms`}
+                      : `${faceDetectorService.getModelDisplayName(
+                          detectorProfile,
+                          enableEmotions,
+                          enableIdentification && knownFaces.length > 0
+                        )} · ${inferenceMs.toFixed(0)}ms`}
                 </span>
               </div>
 
@@ -840,7 +1051,7 @@ export function LiveDetectorView({
                         Loading pretrained BlazeFace neural face detector...
                       </p>
                       <p className="text-xs text-slate-400">
-                        Detection only — no identity recognition or biometric profiling.
+                        100% local processing — face detection, 12 emotions &amp; named Face ID.
                       </p>
                     </div>
                   ) : (
@@ -989,30 +1200,70 @@ export function LiveDetectorView({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 md:grid-cols-6">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4">
                 {savedFaceCrops.map((crop) => (
                   <div
                     key={crop.id}
-                    className="group overflow-hidden rounded-lg border border-[#1E2D4A] bg-[#070D19]"
+                    className="group overflow-hidden rounded-lg border border-[#1E2D4A] bg-[#070D19] flex flex-col"
                   >
                     <img
                       src={crop.dataUrl}
-                      alt={`Detected Face #${crop.trackId}`}
+                      alt={crop.personName || `Detected Face #${crop.trackId}`}
                       referrerPolicy="no-referrer"
                       className="aspect-square w-full object-cover"
                     />
-                    <div className="flex items-center justify-between px-2.5 py-2 text-xs">
-                      <span className="font-mono tabular-nums text-emerald-400">
-                        #{crop.trackId} · {(crop.confidence * 100).toFixed(0)}%
-                      </span>
-                      <a
-                        href={crop.dataUrl}
-                        download={crop.filename}
-                        aria-label={`Download Face #${crop.trackId}`}
-                        className="text-slate-400 hover:text-white"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      </a>
+                    <div className="p-2.5 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-1">
+                        <div className="min-w-0">
+                          <div className="font-mono tabular-nums text-emerald-400 truncate">
+                            {crop.personName ? crop.personName : `#${crop.trackId}`} ·{' '}
+                            {(crop.confidence * 100).toFixed(0)}%
+                          </div>
+                          {crop.emotion && (
+                            <div className="text-[11px] font-medium text-sky-300 truncate">
+                              {crop.emotion}
+                            </div>
+                          )}
+                        </div>
+                        <a
+                          href={crop.dataUrl}
+                          download={crop.filename}
+                          aria-label={`Download Face #${crop.trackId}`}
+                          className="text-slate-400 hover:text-white shrink-0"
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        </a>
+                      </div>
+
+                      {crop.faceDescriptor && crop.faceDescriptor.length > 0 && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleQuickEnrollCrop(crop);
+                          }}
+                          className="flex items-center gap-1 pt-1 border-t border-[#1E2D4A]/70"
+                        >
+                          <input
+                            type="text"
+                            value={cropNameInputs[crop.id] ?? ''}
+                            onChange={(e) =>
+                              setCropNameInputs((prev) => ({
+                                ...prev,
+                                [crop.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Name person..."
+                            aria-label={`Assign name to Face #${crop.trackId}`}
+                            className="min-w-0 flex-1 rounded border border-[#1E2D4A] bg-[#09101F] px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="rounded bg-blue-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-blue-500 shrink-0"
+                          >
+                            Save
+                          </button>
+                        </form>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -1049,24 +1300,89 @@ export function LiveDetectorView({
                 </p>
               </div>
               <div>
-                <p className="text-xs text-slate-400">Live FPS</p>
+                <p className="text-xs text-slate-400">Dominant Emotion</p>
                 <p
-                  data-testid="metric-fps"
-                  className="mt-0.5 font-mono text-2xl font-semibold tabular-nums text-slate-100"
+                  data-testid="metric-dominant-emotion"
+                  className="mt-0.5 text-xl font-semibold text-sky-300 truncate"
                 >
-                  {liveFps.toFixed(1)}
+                  {enableEmotions ? dominantEmotion ?? '—' : 'Off'}
                 </p>
               </div>
               <div>
-                <p className="text-xs text-slate-400">Peak Faces</p>
+                <p className="text-xs text-slate-400">Live FPS · Peak</p>
                 <p
-                  data-testid="metric-peak-faces"
-                  className="mt-0.5 font-mono text-2xl font-semibold tabular-nums text-slate-100"
+                  data-testid="metric-fps"
+                  className="mt-0.5 font-mono text-xl font-semibold tabular-nums text-slate-100"
                 >
-                  {peakFaces}
+                  {liveFps.toFixed(1)} <span className="text-slate-600 font-normal">·</span>{' '}
+                  <span data-testid="metric-peak-faces" className="text-slate-300">
+                    {peakFaces}
+                  </span>
                 </p>
               </div>
             </div>
+
+            {/* Live Expression Breakdown Bars (Top 8 by default, expandable to all 12 emotions) */}
+            {enableEmotions && emotionAverages.length > 0 && (
+              <div
+                data-testid="emotion-breakdown"
+                className="pt-3 border-t border-[#1E2D4A]/70 space-y-2"
+              >
+                <div className="flex items-center justify-between text-xs gap-2">
+                  <span className="font-medium text-slate-300">
+                    Expression Profile ({ALL_EMOTIONS.length})
+                  </span>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowAllEmotions((prev) => !prev)}
+                      className="text-[11px] font-medium text-slate-400 hover:text-slate-200 transition-colors"
+                    >
+                      {showAllEmotions ? 'Top 8' : 'All 12'}
+                    </button>
+                    {isNeutralCalibrated ? (
+                      <button
+                        type="button"
+                        onClick={handleResetCalibration}
+                        className="text-[11px] font-medium text-sky-400 hover:text-sky-300 transition-colors"
+                      >
+                        Reset Neutral
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleCalibrateNeutral}
+                        className="text-[11px] font-medium text-blue-400 hover:text-blue-300 transition-colors"
+                      >
+                        Calibrate Neutral
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  {emotionAverages.slice(0, showAllEmotions ? 12 : 8).map((item) => {
+                    const pct = Math.round(item.score * 100);
+                    return (
+                      <div key={item.label} className="space-y-0.5">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-slate-300">{item.label}</span>
+                          <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                            {pct}%
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[#09101F] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-150 ${getBarWidthClass(
+                              item.score
+                            )} ${getEmotionBarClass(item.label)}`}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Camera & AI Model Settings */}
@@ -1170,6 +1486,51 @@ export function LiveDetectorView({
               </select>
             </div>
 
+            {/* Known Faces Quick Access */}
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-[#1E2D4A] bg-[#09101F] px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-slate-200">
+                  Known Faces ({knownFaces.length})
+                </p>
+                <p className="text-[11px] text-slate-500 truncate">
+                  {knownFaces.length > 0
+                    ? 'Matching live faces against enrolled photos'
+                    : 'Add named photos to identify people'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenKnownFaces}
+                className="inline-flex items-center gap-1.5 rounded-md bg-blue-600/20 border border-blue-500/40 px-2.5 py-1.5 text-xs font-medium text-blue-300 hover:bg-blue-600/30 whitespace-nowrap shrink-0 transition-colors"
+              >
+                <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Add / Manage</span>
+              </button>
+            </div>
+
+            {knownFaces.length > 0 && enableIdentification && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="recognition-slider" className="font-medium text-slate-300">
+                    Face Match Threshold
+                  </label>
+                  <span className="font-mono font-semibold tabular-nums text-sky-400">
+                    {Math.round(recognitionThreshold * 100)}%
+                  </span>
+                </div>
+                <input
+                  id="recognition-slider"
+                  type="range"
+                  min={0.45}
+                  max={0.85}
+                  step={0.02}
+                  value={recognitionThreshold}
+                  onChange={(e) => setRecognitionThreshold(Number(e.target.value))}
+                  className="w-full accent-sky-400 cursor-pointer"
+                />
+              </div>
+            )}
+
             {/* Toggles */}
             <div className="grid grid-cols-2 gap-3 pt-1">
               <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
@@ -1183,6 +1544,26 @@ export function LiveDetectorView({
                   className="h-4 w-4 rounded border-[#1E2D4A] bg-[#09101F] accent-emerald-500"
                 />
                 <span>Face Tracking</span>
+              </label>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableEmotions}
+                  onChange={(e) => setEnableEmotions(e.target.checked)}
+                  className="h-4 w-4 rounded border-[#1E2D4A] bg-[#09101F] accent-sky-400"
+                />
+                <span>12 Emotions</span>
+              </label>
+
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableIdentification}
+                  onChange={(e) => setEnableIdentification(e.target.checked)}
+                  className="h-4 w-4 rounded border-[#1E2D4A] bg-[#09101F] accent-sky-400"
+                />
+                <span>Identify Faces</span>
               </label>
 
               <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
@@ -1217,9 +1598,9 @@ export function LiveDetectorView({
             </div>
           </div>
 
-          {/* Privacy / Model Scope Notice */}
+          {/* Local Processing Notice */}
           <div className="px-5 py-3.5 text-xs text-slate-400 leading-relaxed">
-            Pretrained face detection only. Bounding boxes and temporary session tracking IDs are computed locally with zero identity recognition.
+            Face detection, 12-emotion classification, and named face identification all run 100% locally in your browser.
           </div>
         </aside>
       </div>
@@ -1274,6 +1655,7 @@ export function LiveDetectorView({
                   <th className="px-4 py-2.5 font-medium">Event</th>
                   <th className="px-4 py-2.5 font-medium">Source</th>
                   <th className="px-4 py-2.5 text-right font-medium">Faces</th>
+                  <th className="px-4 py-2.5 font-medium">Emotion</th>
                   <th className="px-4 py-2.5 text-right font-medium">Confidence</th>
                   <th className="px-4 py-2.5 text-right font-medium">FPS</th>
                   <th className="px-5 py-2.5 font-medium">Output</th>
@@ -1297,6 +1679,9 @@ export function LiveDetectorView({
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono font-semibold tabular-nums text-emerald-400">
                       {rec.faceCount}
+                    </td>
+                    <td className="px-4 py-2.5 font-medium text-sky-300 whitespace-nowrap">
+                      {rec.dominantEmotion || '—'}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-emerald-400">
                       {(rec.avgConfidence * 100).toFixed(1)}%

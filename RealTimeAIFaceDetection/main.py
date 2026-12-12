@@ -210,7 +210,35 @@ class FaceDetectionApp(ctk.CTk):
             state="disabled",
             command=self._save_detected_faces,
         )
-        self.save_faces_btn.pack(side="left")
+        self.save_faces_btn.pack(side="left", padx=(0, 10))
+
+        self.add_known_btn = ctk.CTkButton(
+            action_bar,
+            text=f"Add Known Face ({self.detector.known_face_count})",
+            height=38,
+            corner_radius=8,
+            fg_color=THEME["bg_input"],
+            hover_color=THEME["border"],
+            border_width=1,
+            border_color=THEME["accent_sky"],
+            text_color=THEME["accent_sky"],
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self._add_known_face,
+        )
+        self.add_known_btn.pack(side="left", padx=(0, 10))
+
+        self.calibrate_btn = ctk.CTkButton(
+            action_bar,
+            text="Calibrate Neutral",
+            height=38,
+            corner_radius=8,
+            fg_color=THEME["bg_input"],
+            hover_color=THEME["border"],
+            text_color=THEME["text_primary"],
+            font=ctk.CTkFont(size=12),
+            command=self._toggle_neutral_calibration,
+        )
+        self.calibrate_btn.pack(side="left")
 
     def _build_stats_and_controls_panel(self) -> None:
         side_card = ctk.CTkFrame(
@@ -236,11 +264,11 @@ class FaceDetectionApp(ctk.CTk):
         self.confidence_val = self._create_metric_tile(
             side_card, "Avg Confidence", "0.0%", THEME["accent_green"], row=1, col=1
         )
-        self.fps_val = self._create_metric_tile(
-            side_card, "Live FPS", "0.0", THEME["text_primary"], row=2, col=0
+        self.emotion_val = self._create_metric_tile(
+            side_card, "Dominant Emotion", "-", "#38BDF8", row=2, col=0
         )
-        self.peak_faces_val = self._create_metric_tile(
-            side_card, "Peak Faces", "0", THEME["text_primary"], row=2, col=1
+        self.fps_val = self._create_metric_tile(
+            side_card, "Live FPS / Peak", "0.0 / 0", THEME["text_primary"], row=2, col=1
         )
 
         controls = ctk.CTkFrame(side_card, fg_color="transparent")
@@ -340,11 +368,29 @@ class FaceDetectionApp(ctk.CTk):
         self.tracking_var = ctk.BooleanVar(value=True)
         ctk.CTkSwitch(
             toggles,
-            text="Face Tracking (IDs)",
+            text="Tracking",
             variable=self.tracking_var,
             progress_color=THEME["accent_green"],
             command=lambda: self.detector.set_tracking(self.tracking_var.get()),
-        ).pack(side="left", padx=(0, 12))
+        ).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
+
+        self.emotions_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            toggles,
+            text="12 Emotions",
+            variable=self.emotions_var,
+            progress_color=THEME["accent_sky"],
+            command=lambda: self.detector.set_emotions(self.emotions_var.get()),
+        ).grid(row=0, column=1, sticky="w", pady=2)
+
+        self.recognition_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            toggles,
+            text="Identify Faces",
+            variable=self.recognition_var,
+            progress_color=THEME["accent_sky"],
+            command=lambda: self.detector.set_recognition(self.recognition_var.get()),
+        ).grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(4, 0))
 
         self.keypoints_var = ctk.BooleanVar(value=False)
         ctk.CTkSwitch(
@@ -352,7 +398,7 @@ class FaceDetectionApp(ctk.CTk):
             text="Landmarks",
             variable=self.keypoints_var,
             progress_color=THEME["accent_green"],
-        ).pack(side="left")
+        ).grid(row=1, column=1, sticky="w", pady=(4, 0))
 
     def _create_metric_tile(
         self, parent: ctk.CTkFrame, label: str, initial: str, color: str, row: int, col: int
@@ -433,7 +479,7 @@ class FaceDetectionApp(ctk.CTk):
             corner_radius=8,
         )
         self.history_scroll.grid(row=1, column=0, sticky="nsew", padx=16, pady=(0, 14))
-        for col_idx, weight in enumerate((2, 1, 1, 1, 2, 1, 3)):
+        for col_idx, weight in enumerate((2, 1, 1, 1, 2, 1, 2, 1, 2)):
             self.history_scroll.grid_columnconfigure(col_idx, weight=weight)
 
     def _selected_camera_index(self) -> int:
@@ -553,12 +599,16 @@ class FaceDetectionApp(ctk.CTk):
         self._display_fps = float(len(self._fps_timestamps))
 
         detections, _inference_ms = self.detector.detect(frame)
+        show_emotions = self.emotions_var.get()
+        show_names = self.recognition_var.get()
         annotated = self.detector.annotate_frame(
             frame=frame,
             detections=detections,
             fps=self._display_fps,
             show_keypoints=self.keypoints_var.get(),
             show_track_id=self.tracking_var.get(),
+            show_emotions=show_emotions,
+            show_names=show_names,
         )
 
         self._current_raw_frame = frame
@@ -573,10 +623,21 @@ class FaceDetectionApp(ctk.CTk):
         if face_count > self._peak_faces:
             self._peak_faces = face_count
 
+        emotions = [d.emotion for d in detections if d.emotion]
+        dominant_emotion = (
+            max(set(emotions), key=emotions.count) if (show_emotions and emotions) else ""
+        )
+        identified_names = sorted({d.person_name for d in detections if d.person_name})
+        identified_str = ", ".join(identified_names)
+
         self.total_faces_val.configure(text=str(face_count))
         self.confidence_val.configure(text=f"{avg_conf * 100:.1f}%")
-        self.fps_val.configure(text=f"{self._display_fps:.1f}")
-        self.peak_faces_val.configure(text=str(self._peak_faces))
+        self.emotion_val.configure(
+            text=dominant_emotion
+            if show_emotions and dominant_emotion
+            else ("Off" if not show_emotions else "-")
+        )
+        self.fps_val.configure(text=f"{self._display_fps:.1f} / {self._peak_faces}")
 
         rgb_frame = cv2.cvtColor(annotated, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb_frame)
@@ -605,8 +666,50 @@ class FaceDetectionApp(ctk.CTk):
                 camera_index=self.camera.camera_index,
                 fps=self._display_fps,
                 event_type="auto_log",
+                dominant_emotion=dominant_emotion,
+                identified_faces=identified_str,
             )
             self._refresh_history_table()
+
+    def _add_known_face(self) -> None:
+        image_path = filedialog.askopenfilename(
+            title="Select Reference Face Photo",
+            filetypes=[("Image files", "*.jpg *.jpeg *.png *.webp *.bmp")],
+        )
+        if not image_path:
+            return
+        dialog = ctk.CTkInputDialog(
+            text="Enter the person's name for this photo:",
+            title="Enroll Known Face",
+        )
+        person_name = dialog.get_input()
+        if not person_name or not person_name.strip():
+            return
+        ok, message = self.detector.add_known_face(person_name.strip(), Path(image_path))
+        self.add_known_btn.configure(
+            text=f"Add Known Face ({self.detector.known_face_count})"
+        )
+        if ok:
+            messagebox.showinfo("Face Enrolled", message)
+        else:
+            messagebox.showwarning("Enrollment Failed", message)
+
+    def _toggle_neutral_calibration(self) -> None:
+        if self.detector.is_neutral_calibrated:
+            self.detector.reset_neutral()
+            self.calibrate_btn.configure(text="Calibrate Neutral")
+            return
+        if self.detector.calibrate_neutral():
+            self.calibrate_btn.configure(text="Reset Neutral")
+            messagebox.showinfo(
+                "Neutral Calibrated",
+                "Captured your resting expression as Neutral baseline for all 12 emotions.",
+            )
+        else:
+            messagebox.showinfo(
+                "No Face Active",
+                "Start the camera and look at the lens with a relaxed face before calibrating.",
+            )
 
     def _capture_screenshot(self) -> None:
         if self._current_annotated_frame is None:
@@ -622,6 +725,11 @@ class FaceDetectionApp(ctk.CTk):
             else 0.0
         )
         max_conf = max((d.confidence for d in self._current_detections), default=0.0)
+        emotions = [d.emotion for d in self._current_detections if d.emotion]
+        dominant_emotion = max(set(emotions), key=emotions.count) if emotions else ""
+        identified_str = ", ".join(
+            sorted({d.person_name for d in self._current_detections if d.person_name})
+        )
         self.db.log_detection(
             face_count=face_count,
             avg_confidence=avg_conf,
@@ -631,6 +739,8 @@ class FaceDetectionApp(ctk.CTk):
             fps=self._display_fps,
             event_type="screenshot",
             screenshot_path=filepath.name,
+            dominant_emotion=dominant_emotion,
+            identified_faces=identified_str,
         )
         self._refresh_history_table()
         messagebox.showinfo("Screenshot Saved", f"Saved screenshot to:\n{filepath}")
@@ -647,12 +757,19 @@ class FaceDetectionApp(ctk.CTk):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         saved_files: List[str] = []
         for idx, (det, crop) in enumerate(crops, start=1):
-            filename = f"face_{stamp}_id{det.track_id}_{idx}.png"
+            name_slug = f"_{det.person_name.replace(' ', '_')}" if det.person_name else ""
+            emotion_slug = f"_{det.emotion.lower()}" if det.emotion else ""
+            filename = f"face_{stamp}_id{det.track_id}{name_slug}{emotion_slug}_{idx}.png"
             cv2.imwrite(str(DETECTED_FACES_DIR / filename), crop)
             saved_files.append(filename)
 
         avg_conf = sum(d.confidence for d in self._current_detections) / len(self._current_detections)
         max_conf = max(d.confidence for d in self._current_detections)
+        emotions = [d.emotion for d in self._current_detections if d.emotion]
+        dominant_emotion = max(set(emotions), key=emotions.count) if emotions else ""
+        identified_str = ", ".join(
+            sorted({d.person_name for d in self._current_detections if d.person_name})
+        )
         self.db.log_detection(
             face_count=len(saved_files),
             avg_confidence=avg_conf,
@@ -662,6 +779,8 @@ class FaceDetectionApp(ctk.CTk):
             fps=self._display_fps,
             event_type="saved_faces",
             screenshot_path=f"{len(saved_files)} face crop(s)",
+            dominant_emotion=dominant_emotion,
+            identified_faces=identified_str,
         )
         self._refresh_history_table()
         messagebox.showinfo(
@@ -691,7 +810,17 @@ class FaceDetectionApp(ctk.CTk):
         for widget in self.history_scroll.winfo_children():
             widget.destroy()
 
-        headers = ["Timestamp", "Event", "Faces", "Avg Conf", "Model", "FPS", "Saved Output"]
+        headers = [
+            "Timestamp",
+            "Event",
+            "Faces",
+            "Emotion",
+            "Identified",
+            "Avg Conf",
+            "Model",
+            "FPS",
+            "Saved Output",
+        ]
         for col, title in enumerate(headers):
             ctk.CTkLabel(
                 self.history_scroll,
@@ -716,13 +845,19 @@ class FaceDetectionApp(ctk.CTk):
                 rec["timestamp"],
                 rec["event_type"],
                 str(rec["face_count"]),
+                rec.get("dominant_emotion") or "-",
+                rec.get("identified_faces") or "-",
                 f"{rec['avg_confidence'] * 100:.1f}%",
                 rec["model_name"],
                 f"{rec['fps']:.1f}",
                 rec["screenshot_path"] or "-",
             ]
             for col_idx, val in enumerate(values):
-                color = THEME["accent_green"] if col_idx in (2, 3) else THEME["text_primary"]
+                color = (
+                    THEME["accent_green"]
+                    if col_idx in (2, 5)
+                    else (THEME["accent_sky"] if col_idx in (3, 4) else THEME["text_primary"])
+                )
                 ctk.CTkLabel(
                     self.history_scroll,
                     text=val,

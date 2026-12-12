@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import { HistoryView } from './components/HistoryView';
+import { KnownFacesView } from './components/KnownFacesView';
 import { LiveDetectorView } from './components/LiveDetectorView';
 import { PythonProjectView } from './components/PythonProjectView';
 import { SetupGuideView } from './components/SetupGuideView';
 import { TopBar, WorkspaceTab } from './components/TopBar';
 import { downloadPythonProjectZip } from './data/pythonProjectFiles';
+import { KNOWN_FACES_STORAGE_KEY, KnownFaceRecord } from './utils/faceRecognition';
 import { DetectionHistoryRecord } from './utils/history';
 
 const STORAGE_KEY = 'visiontrack_detection_history_v1';
@@ -20,9 +22,21 @@ function loadSavedHistory(): DetectionHistoryRecord[] {
   }
 }
 
+function loadSavedKnownFaces(): KnownFaceRecord[] {
+  try {
+    const raw = window.localStorage.getItem(KNOWN_FACES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('live');
   const [history, setHistory] = useState<DetectionHistoryRecord[]>(() => loadSavedHistory());
+  const [knownFaces, setKnownFaces] = useState<KnownFaceRecord[]>(() => loadSavedKnownFaces());
   const [isDownloadingZip, setIsDownloadingZip] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -38,7 +52,6 @@ export default function App() {
 
   useEffect(() => {
     try {
-      // Limit stored screenshot data URLs so localStorage stays compact and fast
       const compact = history.slice(0, 80).map((item, idx) =>
         idx > 12 && item.screenshotDataUrl
           ? { ...item, screenshotDataUrl: undefined }
@@ -49,6 +62,14 @@ export default function App() {
       // Ignore quota errors cleanly
     }
   }, [history]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(KNOWN_FACES_STORAGE_KEY, JSON.stringify(knownFaces));
+    } catch {
+      // Ignore quota errors cleanly
+    }
+  }, [knownFaces]);
 
   const handleLogHistory = useCallback((record: DetectionHistoryRecord) => {
     setHistory((prev) => [record, ...prev].slice(0, 100));
@@ -62,6 +83,28 @@ export default function App() {
       // Ignore storage error
     }
     showToast('Cleared detection history.');
+  }, [showToast]);
+
+  const handleAddKnownFace = useCallback((record: KnownFaceRecord) => {
+    setKnownFaces((prev) => [record, ...prev]);
+  }, []);
+
+  const handleRemoveKnownFace = useCallback(
+    (id: string) => {
+      setKnownFaces((prev) => prev.filter((item) => item.id !== id));
+      showToast('Removed person from Known Faces gallery.');
+    },
+    [showToast]
+  );
+
+  const handleClearAllKnownFaces = useCallback(() => {
+    setKnownFaces([]);
+    try {
+      window.localStorage.removeItem(KNOWN_FACES_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+    showToast('Cleared all enrolled faces.');
   }, [showToast]);
 
   const handleDownloadZip = useCallback(async () => {
@@ -89,8 +132,22 @@ export default function App() {
         {activeTab === 'live' && (
           <LiveDetectorView
             history={history}
+            knownFaces={knownFaces}
+            onAddKnownFace={handleAddKnownFace}
+            onOpenKnownFaces={() => setActiveTab('known')}
             onLogHistory={handleLogHistory}
             onOpenFullHistory={() => setActiveTab('history')}
+            onNotify={showToast}
+          />
+        )}
+
+        {activeTab === 'known' && (
+          <KnownFacesView
+            knownFaces={knownFaces}
+            onAddKnownFace={handleAddKnownFace}
+            onRemoveKnownFace={handleRemoveKnownFace}
+            onClearAllKnownFaces={handleClearAllKnownFaces}
+            onOpenLiveDetector={() => setActiveTab('live')}
             onNotify={showToast}
           />
         )}
@@ -122,8 +179,8 @@ export default function App() {
 
       <footer className="border-t border-[#1E2D4A] bg-[#070D19]">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 py-4 text-xs text-slate-500 sm:px-6 lg:px-8">
-          <span>VisionTrack · Real-Time AI Face Detection &amp; Python Project Suite</span>
-          <span>Pretrained face detection only — no identity recognition</span>
+          <span>VisionTrack · Real-Time AI Face Detection, 12-Emotion &amp; Face ID Suite</span>
+          <span>100% local processing — all photos and embeddings stay on your device</span>
         </div>
       </footer>
 

@@ -1,3 +1,5 @@
+import type { BlendshapeMap, EmotionLabel } from './emotion';
+
 export interface BoundingBox {
   x1: number;
   y1: number;
@@ -14,6 +16,13 @@ export interface RawFaceDetection {
   bbox: BoundingBox;
   confidence: number;
   keypoints?: Keypoint[];
+  emotion?: EmotionLabel;
+  emotionConfidence?: number;
+  emotionScores?: Record<EmotionLabel, number>;
+  rawBlendshapes?: BlendshapeMap;
+  faceDescriptor?: number[];
+  personName?: string;
+  matchScore?: number;
 }
 
 export interface TrackedFaceDetection extends RawFaceDetection {
